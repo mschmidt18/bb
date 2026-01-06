@@ -127,10 +127,16 @@ class BitbucketClient:
             if kwargs.get("auth"):
                 auth = kwargs.pop("auth")
             else:
-                auth = auth = (
-                    self.config.get("auth.username"),
-                    self.config.get("auth.app_password"),
-                )
+                # Support both API Token and App Password authentication
+                # API Token takes precedence if configured
+                token = self.config.get("auth.token")
+                if token:
+                    auth = (self.config.get("auth.email"), token)
+                else:
+                    auth = (
+                        self.config.get("auth.username"),
+                        self.config.get("auth.app_password"),
+                    )
 
             response = requests.request(
                 method,

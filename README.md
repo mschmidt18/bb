@@ -21,6 +21,20 @@ pipx install bitbucket-cloud-cli
 
 ## Quick Start
 
+### Authentication & API Token Scopes
+
+To use this CLI, you'll need a Bitbucket API token with the following scopes:
+
+**Required scopes** (when creating your token at https://id.atlassian.com/manage-profile/security/api-tokens):
+- `read:user:bitbucket` - Read user account information
+- `read:repository:bitbucket` - Read access to repositories
+- `read:pullrequest:bitbucket` - Read access to pull requests
+- `write:pullrequest:bitbucket` - Create, approve, comment on, and manage pull requests
+
+**Note:** When creating your API token, Atlassian uses the newer scope naming format shown above. For reference, the equivalent older OAuth 2.0 scopes are `account` and `pullrequest:write`.
+
+### Getting Started
+
 1. Login to Bitbucket:
 ```bash
 bb auth login

@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Self
 from bb.core.config import BBConfig
 from bb.models.base import BaseModel, BitbucketClient
 from bb.tui.types import RepositoryType
-from bb.typeshed import Ok, Result
+from bb.typeshed import Err, Ok, Result
 
 
 @dataclass
@@ -16,9 +16,10 @@ class UserStatus:
     nickname: str
     account_status: str
     has_2fa_enabled: bool
-    app_password_preview: str  # First 4 chars + asterisks
+    credential_preview: str  # First 4 chars + asterisks
     scopes: List[str]
     uuid: str
+    is_api_token: bool = False
 
     def format_message(self) -> List[str]:
         """Format the status as a list of message lines"""
@@ -26,7 +27,12 @@ class UserStatus:
         msg.append(f"- Logged in as [bold]{self.display_name}[/] ({self.nickname})")
         msg.append(f"- Account status: {self.account_status}")
         msg.append(f"- 2FA enabled: {self.has_2fa_enabled}")
-        msg.append(f"- App password: {self.app_password_preview}")
+        if self.is_api_token:
+            msg.append("- Auth method: API Token")
+            msg.append(f"- Token: {self.credential_preview}")
+        else:
+            msg.append("- Auth method: App Password [yellow](deprecated)[/]")
+            msg.append(f"- App password: {self.credential_preview}")
         msg.append(f"- Scopes: {[f"'{s}'" for s in self.scopes]}")
         return msg
 
@@ -80,16 +86,24 @@ class User(BaseModel):
     @classmethod
     def from_current_config(cls) -> Self:
         conf = BBConfig()
-        return cls(uuid=conf.get("auth.uuid"), display_name=conf.get("auth.username"))
+        # For API Token auth, username won't exist - fall back to email
+        display_name = conf.get("auth.username") or conf.get("auth.email")
+        return cls(uuid=conf.get("auth.uuid"), display_name=display_name)
 
     @classmethod
     def validate_credentials(
-        cls, username: str, app_password: str
+        cls, identifier: str, credential: str, is_api_token: bool = False
     ) -> Result[UserStatus, Exception]:
-        """Validate credentials by making an authenticated request with them"""
+        """Validate credentials by making an authenticated request with them.
+
+        Args:
+            identifier: Username (for App Password) or email (for API Token)
+            credential: The App Password or API Token
+            is_api_token: True if credential is an API Token (starts with ATAT)
+        """
         client = BitbucketClient(BBConfig())  # Create new client
         result = client._make_request(
-            "GET", f"{cls.BASE_API_URL}/user", auth=(username, app_password)
+            "GET", f"{cls.BASE_API_URL}/user", auth=(identifier, credential)
         )
 
         if result.is_err():
@@ -99,7 +113,7 @@ class User(BaseModel):
         user_data = result.unwrap()
 
         # Create status object with provided credentials
-        app_password_preview = f"{app_password[0:4]}{'*' * (len(app_password) - 4)}"
+        credential_preview = f"{credential[:4]}{'*' * max(0, len(credential) - 4)}"
         scopes = user_data["headers"]["X-Oauth-Scopes"].split(",")
 
         return Ok(
@@ -110,9 +124,10 @@ class User(BaseModel):
                 ),
                 account_status=user_data.get("account_status", "unknown"),
                 has_2fa_enabled=user_data.get("has_2fa_enabled", False),
-                app_password_preview=app_password_preview,
+                credential_preview=credential_preview,
                 scopes=scopes,
                 uuid=user_data.get("uuid", ""),
+                is_api_token=is_api_token,
             )
         )
 
@@ -127,10 +142,20 @@ class User(BaseModel):
         raw_response = raw_result.unwrap()
         user_data = raw_response
 
-        # Get app password from config
+        # Get credential from config - API Token takes precedence
         conf = BBConfig()
-        app_password = conf.get("auth.app_password")
-        app_password_preview = f"{app_password[0:4]}{'*' * (len(app_password) - 4)}"
+        token = conf.get("auth.token")
+        if token:
+            credential = token
+            is_api_token = True
+        else:
+            credential = conf.get("auth.app_password")
+            is_api_token = False
+
+        if not credential:
+            return Err(Exception("No credentials configured"))
+
+        credential_preview = f"{credential[:4]}{'*' * max(0, len(credential) - 4)}"
 
         # Extract scopes from response headers
         scopes = raw_response["headers"]["X-Oauth-Scopes"].split(",")
@@ -143,9 +168,10 @@ class User(BaseModel):
                 ),
                 account_status=user_data.get("account_status", "unknown"),
                 has_2fa_enabled=user_data.get("has_2fa_enabled", False),
-                app_password_preview=app_password_preview,
+                credential_preview=credential_preview,
                 scopes=scopes,
                 uuid=user_data.get("uuid", ""),
+                is_api_token=is_api_token,
             )
         )
 
