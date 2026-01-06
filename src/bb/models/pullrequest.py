@@ -183,3 +183,52 @@ class PullRequest(BaseModel):
             return date.strftime("%Y-%m-%d %H:%M:%S UTC")
         except (ValueError, AttributeError):
             return date_str
+
+    def to_dict(self) -> Dict:
+        """Convert PullRequest to dictionary for JSON serialization"""
+        return {
+            "id": self.id,
+            "title": self.title,
+            "author": self.author,
+            "description": self.description,
+            "status": self.status,
+            "branch": self.branch,
+            "created": self.created,
+            "reviewers": self.reviewers,
+            "approvals": self.approvals,
+            "comment_count": self.comment_count,
+            "source_commit": self.source_commit,
+            "destination_commit": self.destination_commit,
+            "web_url": self.web_url,
+            "repository": {
+                "workspace": self.repository.workspace,
+                "slug": self.repository.slug,
+            },
+        }
+
+    def get_raw_diff(self) -> Result[str, Exception]:
+        """Get raw diff as string for stdout output"""
+        return self.client().get(f"{self.api_detail_url}/diff", headers={"Accept": "text/plain"})
+
+    def add_comment(self, body: str) -> Result[Dict, Exception]:
+        """Add a comment to this pull request
+
+        API: POST /2.0/repositories/{workspace}/{slug}/pullrequests/{id}/comments
+        """
+        url = f"{self.api_detail_url}/comments"
+        return self.client().post(url, json={"content": {"raw": body}})
+
+    def request_changes(self, body: str) -> Result[Dict, Exception]:
+        """Request changes on this pull request
+
+        API: POST /2.0/repositories/{workspace}/{slug}/pullrequests/{id}/request-changes
+        Note: Will fail if Bitbucket doesn't support this endpoint
+        """
+        # First add the comment with feedback
+        comment_result = self.add_comment(body)
+        if comment_result.is_err():
+            return comment_result
+
+        # Then mark as requesting changes
+        url = f"{self.api_detail_url}/request-changes"
+        return self.client().post(url)

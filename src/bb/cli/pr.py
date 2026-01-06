@@ -1,3 +1,6 @@
+import json as json_lib
+import sys
+
 import click
 from rich.console import Console
 from rich.table import Table
@@ -203,3 +206,101 @@ def review(repo_slug):
     from bb.tui import review_prs
 
     review_prs(repo_slug)
+
+
+@pr.command()
+@click.argument("pr_id", type=int)
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@repo_context_command
+def view(repo_slug, pr_id, as_json):
+    """View pull request details"""
+    workspace, slug = repo_slug.split("/")
+    repo = Repository(workspace=workspace, slug=slug)
+
+    try:
+        pr = repo.pullrequests.get(pr_id).unwrap()
+    except Exception as e:
+        console.print(f"[bold red]Error:[/] {e}")
+        return
+
+    if as_json:
+        print(json_lib.dumps(pr.to_dict(), indent=2))
+    else:
+        console.print(f"[bold cyan]PR #{pr.id}[/] {pr.title}")
+        console.print(f"[dim]Author:[/] {pr.author}")
+        console.print(f"[dim]Branch:[/] {pr.branch}")
+        console.print(f"[dim]Status:[/] {pr.status}")
+        console.print(f"[dim]Reviewers:[/] {', '.join(pr.reviewers) or 'None'}")
+        console.print(f"[dim]Approvals:[/] {', '.join(pr.approvals) or 'None'}")
+        console.print(f"[dim]Comments:[/] {pr.comment_count}")
+        console.print(f"[dim]URL:[/] {pr.web_url}")
+        if pr.description:
+            console.print(f"\n[bold]Description:[/]\n{pr.description}")
+
+
+@pr.command()
+@click.argument("pr_id", type=int)
+@repo_context_command
+def diff(repo_slug, pr_id):
+    """Output pull request diff to stdout"""
+    workspace, slug = repo_slug.split("/")
+    repo = Repository(workspace=workspace, slug=slug)
+
+    try:
+        pr = repo.pullrequests.get(pr_id).unwrap()
+        raw_diff = pr.get_raw_diff().unwrap()
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return
+
+    print(raw_diff)
+
+
+@pr.command()
+@click.argument("pr_id", type=int)
+@repo_context_command
+def approve(repo_slug, pr_id):
+    """Approve a pull request"""
+    workspace, slug = repo_slug.split("/")
+    repo = Repository(workspace=workspace, slug=slug)
+
+    try:
+        pr = repo.pullrequests.get(pr_id).unwrap()
+        pr.approve().unwrap()
+        console.print(f"[green]Successfully approved PR #{pr_id}[/]")
+    except Exception as e:
+        console.print(f"[bold red]Error:[/] {e}")
+
+
+@pr.command()
+@click.argument("pr_id", type=int)
+@click.option("--body", "-b", required=True, help="Comment body text")
+@repo_context_command
+def comment(repo_slug, pr_id, body):
+    """Add a comment to a pull request"""
+    workspace, slug = repo_slug.split("/")
+    repo = Repository(workspace=workspace, slug=slug)
+
+    try:
+        pr = repo.pullrequests.get(pr_id).unwrap()
+        pr.add_comment(body).unwrap()
+        console.print(f"[green]Comment added to PR #{pr_id}[/]")
+    except Exception as e:
+        console.print(f"[bold red]Error:[/] {e}")
+
+
+@pr.command("request-changes")
+@click.argument("pr_id", type=int)
+@click.option("--body", "-b", required=True, help="Feedback explaining requested changes")
+@repo_context_command
+def request_changes(repo_slug, pr_id, body):
+    """Request changes on a pull request"""
+    workspace, slug = repo_slug.split("/")
+    repo = Repository(workspace=workspace, slug=slug)
+
+    try:
+        pr = repo.pullrequests.get(pr_id).unwrap()
+        pr.request_changes(body).unwrap()
+        console.print(f"[yellow]Changes requested on PR #{pr_id}[/]")
+    except Exception as e:
+        console.print(f"[bold red]Error:[/] {e}")

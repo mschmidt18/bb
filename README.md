@@ -5,8 +5,11 @@ A modern command-line interface for interacting with Bitbucket Cloud.
 ## Features
 
 - **Pull Request Management**
-  - List, create, and review pull requests
+  - List, create, view, and review pull requests
+  - Approve PRs, add comments, and request changes
+  - Get PR diffs for piping to other tools
   - Smart reviewer selection with CODEOWNERS and default reviewers integration
+  - JSON output support for agentic workflows (Claude Code, GitHub Copilot, etc.)
 - Rich terminal UI for PR reviews
 
 - **Configuration**
@@ -53,6 +56,33 @@ bb pr create
 4. Review pull requests interactively:
 ```bash
 bb pr review
+```
+
+5. View PR details:
+```bash
+bb pr view 123          # Human-readable output
+bb pr view 123 --json   # JSON output for scripting
+```
+
+6. Get PR diff:
+```bash
+bb pr diff 123          # Output diff to stdout
+bb pr diff 123 | less   # Pipe to pager
+```
+
+7. Approve a PR:
+```bash
+bb pr approve 123
+```
+
+8. Add a comment:
+```bash
+bb pr comment 123 --body "LGTM!"
+```
+
+9. Request changes:
+```bash
+bb pr request-changes 123 --body "Please fix the failing tests"
 ```
 
 Configuration is stored in `~/.config/bb/config.toml`:

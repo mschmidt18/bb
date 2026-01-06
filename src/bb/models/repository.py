@@ -80,7 +80,14 @@ class PullRequestCollection:
 
         from bb.models import PullRequest
 
-        return Ok(PullRequest.from_api_response(result.unwrap()))
+        # Add repository info to PR data (same as list() method)
+        pr_data = result.unwrap()
+        pr_data["repository"] = {
+            "workspace": {"slug": self.repository.workspace},
+            "slug": self.repository.slug,
+        }
+
+        return Ok(PullRequest.from_api_response(pr_data))
 
     def create(
         self,
