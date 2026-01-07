@@ -1,5 +1,7 @@
 import json as json_lib
+import re
 import sys
+from pathlib import Path
 
 import click
 from rich.console import Console
@@ -18,6 +20,43 @@ from bb.exceptions import GitPushRejectedException, IPWhitelistException
 from bb.models import Repository, User
 from bb.utils import repo_context_command
 from bb.live_table import SelectableRow, generate_live_table
+
+
+# UUID format validation regex (Bitbucket uses {uuid} format with braces)
+UUID_PATTERN = re.compile(r"^\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?$", re.IGNORECASE)
+
+
+def validate_uuid(ctx, param, value):
+    """Validate that each reviewer UUID is in valid format."""
+    if not value:
+        return value
+    validated = []
+    for uuid in value:
+        if not UUID_PATTERN.match(uuid):
+            raise click.BadParameter(f"Invalid UUID format: {uuid}")
+        # Ensure UUID has braces (Bitbucket format)
+        if not uuid.startswith("{"):
+            uuid = "{" + uuid + "}"
+        validated.append(uuid)
+    return tuple(validated)
+
+
+def validate_description_file(ctx, param, value):
+    """Validate that description file exists and is readable, or handle stdin."""
+    if value is None:
+        return None
+    if value == "-":
+        # Read from stdin
+        return sys.stdin.read()
+    path = Path(value)
+    if not path.exists():
+        raise click.BadParameter(f"File not found: {value}")
+    if not path.is_file():
+        raise click.BadParameter(f"Not a file: {value}")
+    try:
+        return path.read_text()
+    except Exception as e:
+        raise click.BadParameter(f"Cannot read file: {e}")
 
 console = Console()
 
@@ -105,10 +144,120 @@ def list(repo_slug, _all, mine, reviewing):
     default=True,
     help="Close source branch after merge [bool]",
 )
+@click.option(
+    "--title",
+    "-t",
+    help="Pull request title (bypasses editor when used with --description or --description-file)",
+)
+@click.option(
+    "--description",
+    "-D",
+    "description_text",
+    help="Pull request description (bypasses editor when used with --title)",
+)
+@click.option(
+    "--description-file",
+    callback=validate_description_file,
+    help="Read description from file (use '-' for stdin)",
+)
+@click.option(
+    "--reviewer",
+    "-r",
+    multiple=True,
+    callback=validate_uuid,
+    help="Reviewer UUID (can be specified multiple times)",
+)
+@click.option(
+    "--default-reviewers",
+    is_flag=True,
+    default=False,
+    help="Auto-select effective/default reviewers without prompting",
+)
+@click.option(
+    "--no-reviewers",
+    is_flag=True,
+    default=False,
+    help="Create PR without any reviewers",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Non-interactive mode (requires --title)",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Output created PR details as JSON",
+)
+@click.option(
+    "--no-push",
+    is_flag=True,
+    default=False,
+    help="Skip pushing the branch before creating PR",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Validate and show what would be created without actually creating the PR",
+)
 @repo_context_command
-def create(repo_slug, close_source_branch, src, dest):
+def create(
+    repo_slug,
+    close_source_branch,
+    src,
+    dest,
+    title,
+    description_text,
+    description_file,
+    reviewer,
+    default_reviewers,
+    no_reviewers,
+    yes,
+    as_json,
+    no_push,
+    dry_run,
+):
+    """Create a new pull request.
+    
+    For non-interactive/automated workflows, use --title with --description or
+    --description-file, and one of --reviewer, --default-reviewers, or --no-reviewers.
+    """
     workspace, slug = repo_slug.split("/")
     repo = Repository(workspace=workspace, slug=slug)
+
+    # Validate mutually exclusive reviewer options
+    reviewer_options = sum([bool(reviewer), default_reviewers, no_reviewers])
+    if reviewer_options > 1:
+        console.print("[bold red]Error:[/] --reviewer, --default-reviewers, and --no-reviewers are mutually exclusive")
+        return
+
+    # Validate --yes requirements
+    if yes and not title:
+        console.print("[bold red]Error:[/] --yes requires --title to be specified")
+        return
+
+    # Validate description options
+    if description_text and description_file:
+        console.print("[bold red]Error:[/] --description and --description-file are mutually exclusive")
+        return
+
+    # Determine effective description
+    description = description_file or description_text
+
+    # In non-interactive mode, require description when title is provided
+    if yes and title and not description:
+        console.print("[bold red]Error:[/] --yes mode requires --description or --description-file when --title is specified")
+        return
+
+    # In non-interactive mode, require reviewer specification
+    if yes and not (reviewer or default_reviewers or no_reviewers):
+        console.print("[bold red]Error:[/] --yes mode requires --reviewer, --default-reviewers, or --no-reviewers")
+        return
 
     if not src:
         src = get_current_branch().unwrap()
@@ -121,68 +270,130 @@ def create(repo_slug, close_source_branch, src, dest):
 
     dest = dest or get_default_branch().unwrap()
 
-    console.print(
-        f"Creating new pull request for [bold blue]{src}[/] into [bold blue]{dest}[/] for {repo_slug}"
-    )
-    if not get_current_diff_to_main().unwrap():
-        return console.print("[bold red]Aborting - no changes on local branch")
-
-    with Console().status("Pushing local branch"):
-        try:
-            push_branch(src).unwrap()
-        except (GitPushRejectedException, IPWhitelistException) as e:
-            console.print(f"[bold red]Error pushing {src}")
-            console.print(f"[bold red]{e}")
-            return
-
-    # Generate default description
-    with Console().status("Generating PR Description"):
-        default_desc = repo.get_default_description(src, dest).unwrap()
-        try:
-            title, description = edit_tmp_file(
-                default_desc.format_for_editor()
-            ).unwrap()
-        except ValueError:
-            console.print("[bold red]Aborting due to empty description")
-            return
-
-    # Fetch 'effective_reviewers' which should be the total set of default reviewers
-    # and CODEOWNERS defined reviewers - pre-selected, and some number of recommended reviewers - un-selected.
-    # Generate a list of `live_table` rows that have all of these users pre-selected
-    with Console().status("Calculating effective reviewers"):
-        effective_reviewers = repo.get_effective_reviewers(src, dest).unwrap()
-        # recommended_reviewers = recommended_result.json()
-
-    with Console().status("Fetching recommended reviewers"):
-        recommended_reviewers = repo.get_recommended_reviewers(src, dest).unwrap()
-
-    rows = []
-
-    for rev in recommended_reviewers:
-        # Look ahead into effective reviewers, if the user is already in there, dont add them
-        if (
-            rev not in effective_reviewers
-            and rev.uuid != User.from_current_config().uuid
-        ):
-            name = Text(rev.display_name)
-            name.apply_meta({"uuid": rev.uuid})
-            rows.append(SelectableRow([name], selected=False))
-
-    # Effective reviewers should be added by default
-    for er in effective_reviewers:
-        if er.uuid != User.from_current_config().uuid:
-            name = Text(er.display_name, style="bold magenta")
-            name.apply_meta({"uuid": er.uuid})
-            rows.append(SelectableRow([name], selected=True))
-
-    selected_reviewers = [
-        User(display_name=u[0].plain, uuid=u[0].spans[0].style.meta["uuid"])
-        for u in generate_live_table(
-            "\n\n[bold]Select Reviewers[/bold]\n(space to select, enter to submit)",
-            ["name"],
-            rows,
+    if not as_json:
+        console.print(
+            f"Creating new pull request for [bold blue]{src}[/] into [bold blue]{dest}[/] for {repo_slug}"
         )
-    ]
+    if not get_current_diff_to_main().unwrap():
+        if as_json:
+            print(json_lib.dumps({"error": "No changes on local branch"}))
+        else:
+            console.print("[bold red]Aborting - no changes on local branch")
+        return
+
+    # Push branch unless --no-push is specified
+    if not no_push:
+        with Console().status("Pushing local branch"):
+            try:
+                push_branch(src).unwrap()
+            except (GitPushRejectedException, IPWhitelistException) as e:
+                if as_json:
+                    print(json_lib.dumps({"error": f"Error pushing {src}: {e}"}))
+                else:
+                    console.print(f"[bold red]Error pushing {src}")
+                    console.print(f"[bold red]{e}")
+                return
+
+    # Get title and description - either from CLI args or interactive editor
+    if title and description is not None:
+        # Both provided via CLI, skip editor
+        pass
+    else:
+        # Need interactive editor
+        if yes:
+            console.print("[bold red]Error:[/] Interactive input required but --yes mode enabled")
+            return
+        
+        with Console().status("Generating PR Description"):
+            default_desc = repo.get_default_description(src, dest).unwrap()
+            try:
+                title, description = edit_tmp_file(
+                    default_desc.format_for_editor()
+                ).unwrap()
+            except ValueError:
+                console.print("[bold red]Aborting due to empty description")
+                return
+
+    # Handle reviewer selection
+    selected_reviewers = []
+    
+    if no_reviewers:
+        # No reviewers requested
+        selected_reviewers = []
+    elif reviewer:
+        # Reviewers specified via CLI
+        selected_reviewers = [User(display_name="", uuid=uuid) for uuid in reviewer]
+    elif default_reviewers:
+        # Auto-select effective reviewers (skip CODEOWNERS in non-interactive mode)
+        with Console().status("Calculating effective reviewers"):
+            effective_reviewers = repo.get_effective_reviewers(src, dest, include_codeowners=False).unwrap()
+        selected_reviewers = [er for er in effective_reviewers if er.uuid != User.from_current_config().uuid]
+    else:
+        # Interactive reviewer selection
+        if yes:
+            console.print("[bold red]Error:[/] Interactive input required but --yes mode enabled")
+            return
+        
+        # Fetch 'effective_reviewers' which should be the total set of default reviewers
+        # and CODEOWNERS defined reviewers - pre-selected, and some number of recommended reviewers - un-selected.
+        # Generate a list of `live_table` rows that have all of these users pre-selected
+        with Console().status("Calculating effective reviewers"):
+            effective_reviewers = repo.get_effective_reviewers(src, dest).unwrap()
+
+        with Console().status("Fetching recommended reviewers"):
+            recommended_reviewers = repo.get_recommended_reviewers(src, dest).unwrap()
+
+        rows = []
+
+        for rev in recommended_reviewers:
+            # Look ahead into effective reviewers, if the user is already in there, dont add them
+            if (
+                rev not in effective_reviewers
+                and rev.uuid != User.from_current_config().uuid
+            ):
+                name = Text(rev.display_name)
+                name.apply_meta({"uuid": rev.uuid})
+                rows.append(SelectableRow([name], selected=False))
+
+        # Effective reviewers should be added by default
+        for er in effective_reviewers:
+            if er.uuid != User.from_current_config().uuid:
+                name = Text(er.display_name, style="bold magenta")
+                name.apply_meta({"uuid": er.uuid})
+                rows.append(SelectableRow([name], selected=True))
+
+        selected_reviewers = [
+            User(display_name=u[0].plain, uuid=u[0].spans[0].style.meta["uuid"])
+            for u in generate_live_table(
+                "\n\n[bold]Select Reviewers[/bold]\n(space to select, enter to submit)",
+                ["name"],
+                rows,
+            )
+        ]
+
+    # Dry run - show what would be created
+    if dry_run:
+        pr_info = {
+            "title": title,
+            "description": description,
+            "source_branch": src,
+            "dest_branch": dest,
+            "close_source_branch": close_source_branch,
+            "reviewers": [{"uuid": r.uuid, "display_name": r.display_name} for r in selected_reviewers],
+        }
+        if as_json:
+            print(json_lib.dumps({"dry_run": True, "would_create": pr_info}, indent=2))
+        else:
+            console.print("\n[bold yellow]DRY RUN[/] - Would create PR with:")
+            console.print(f"  [dim]Title:[/] {title}")
+            console.print(f"  [dim]Source:[/] {src}")
+            console.print(f"  [dim]Destination:[/] {dest}")
+            console.print(f"  [dim]Close source branch:[/] {close_source_branch}")
+            console.print(f"  [dim]Reviewers:[/] {len(selected_reviewers)}")
+            for r in selected_reviewers:
+                console.print(f"    - {r.display_name or r.uuid}")
+            console.print(f"  [dim]Description:[/]\n{description}")
+        return
 
     try:
         with Console().status("Creating pull request"):
@@ -194,9 +405,15 @@ def create(repo_slug, close_source_branch, src, dest):
                 reviewers=selected_reviewers,
             )
             pr = result.unwrap()
-            console.print(f"Successfully created PR - {pr.web_url}")
+            if as_json:
+                print(json_lib.dumps(pr.to_dict(), indent=2))
+            else:
+                console.print(f"Successfully created PR - {pr.web_url}")
     except Exception as exc:
-        console.print(f"[bold red]Aborting: {str(exc)}")
+        if as_json:
+            print(json_lib.dumps({"error": str(exc)}))
+        else:
+            console.print(f"[bold red]Aborting: {str(exc)}")
 
 
 @pr.command()

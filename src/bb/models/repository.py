@@ -113,17 +113,17 @@ class PullRequestCollection:
         if result.is_err():
             return result
 
-        result = result.unwrap()
+        pr_data = result.unwrap()
         from bb.models import PullRequest
 
         # Manually patch the repo data from the local instance to avoid fetching API data
         # we already have
-        result.unwrap()["repository"] = {
+        pr_data["repository"] = {
             "workspace": {"slug": self.repository.workspace},
             "slug": self.repository.slug,
         }
 
-        return Ok(PullRequest.from_api_response(result))
+        return Ok(PullRequest.from_api_response(pr_data))
 
 
 @dataclass
@@ -197,10 +197,16 @@ class Repository(BaseModel):
         return Ok(DefaultDescription(**result.unwrap()))
 
     def get_effective_reviewers(
-        self, src_branch: str, dest_branch: str
+        self, src_branch: str, dest_branch: str, include_codeowners: bool = True
     ) -> Result[Set[UserType], Exception]:
         """Given a src and destination branch, query both the effective reviewers and codeowners
-        returning a unified set of 'effective reviewers'"""
+        returning a unified set of 'effective reviewers'
+        
+        Args:
+            src_branch: Source branch name
+            dest_branch: Destination branch name
+            include_codeowners: Whether to fetch CODEOWNERS (default True, set False for non-interactive flows)
+        """
         users: Set[UserType] = set()
 
         # Default reviewers
@@ -217,15 +223,16 @@ class Repository(BaseModel):
             for u in dr_result.unwrap().get("values")
         ]
 
-        # CODEOWNERS
-        co_url = f"{self.BASE_API_INTERNAL_URL}/repositories/bitbucket/core/codeowners/{src_branch}..{dest_branch}"
+        # CODEOWNERS - skip in non-interactive mode to avoid 403 errors
+        if include_codeowners:
+            co_url = f"{self.BASE_API_INTERNAL_URL}/repositories/bitbucket/core/codeowners/{src_branch}..{dest_branch}"
 
-        co_result = self.client().get(co_url)
+            co_result = self.client().get(co_url)
 
-        if co_result.is_err():
-            return co_result
+            if co_result.is_err():
+                return co_result
 
-        [users.add(User.from_api_response(u)) for u in co_result.unwrap()]
+            [users.add(User.from_api_response(u)) for u in co_result.unwrap()]
 
         return Ok(users)
 
